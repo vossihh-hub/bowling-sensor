@@ -39,6 +39,9 @@
   .unit { color: var(--muted); }
   #max { font-size: 1.5rem; font-weight: 600; margin-top: 8px; font-variant-numeric: tabular-nums; }
   #last { font-size: 1.15rem; margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
+  #state { margin: 8px 0 0; font-weight: 600; min-height: 1.4em; }
+  #state.ready { color: var(--accent); }
+  input[type=checkbox] { width: 24px; min-height: 24px; accent-color: var(--accent); }
   #limit { color: var(--warn); margin: 8px 0 0; }
   dl { display: grid; grid-template-columns: repeat(4, 1fr); margin: 16px 0; text-align: center; }
   dt { color: var(--muted); font-size: .875rem; }
@@ -69,6 +72,7 @@
   <div id="rpm">0</div>
   <div class="unit">RPM</div>
   <div id="max">Max 0</div>
+  <p id="state"></p>
   <p id="limit" hidden>Messgrenze erreicht. Der echte Max-Wert kann höher sein.</p>
   <p id="last" hidden></p>
 </section>
@@ -95,11 +99,22 @@
 <label>Als Wurf zählen ab (Release-RPM)
   <input id="min" type="number" min="100" max="600" inputmode="numeric">
 </label>
+<label>Testmodus: jede Drehung von Hand zählt
+  <input id="test" type="checkbox">
+</label>
 
 <script>
 const SERVICE = '19b10000-e8f2-537e-4f6c-d104768a1214';
 const TEXT_CHAR = '19b10002-e8f2-537e-4f6c-d104768a1214';
 const THROW_CHAR = '19b10003-e8f2-537e-4f6c-d104768a1214';
+const MODE_CHAR = '19b10004-e8f2-537e-4f6c-d104768a1214';
+const STATES = {
+  R: 'Bereit – jetzt drehen',
+  M: 'Misst …',
+  W: 'Bitte kurz stillhalten …',
+  K: 'Zu kurz für einen Wurf. Bitte kurz stillhalten …',
+  L: 'Treffer erkannt, 15 Sekunden Pause'
+};
 const LANE_M = 18.29;   // Foullinie bis Kopfpin
 
 const $ = id => document.getElementById(id);
@@ -111,27 +126,29 @@ function save(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
 }
 
-// { t: Zeit, rpm: Release-RPM, max, ms: Laufzeit, limit: Messgrenze beim Release, guess: geschaetzt }
+// { t: Zeit, rpm: Release-RPM, max, ms: Laufzeit, limit: Messgrenze beim Release, guess: geschaetzt, test: Testmodus }
 let throws = load('throws', []);
 let minRpm = load('minRpm', 100);
 let lastThrow = load('lastThrow', '');   // zuletzt uebernommene Wurf-Meldung
 
 const kmh = x => x.ms ? LANE_M / (x.ms / 1000) * 3.6 : null;
 const showKmh = v => v.toLocaleString('de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-const showRpm = x => (x.limit ? '≥ ' : x.guess ? 'ca. ' : '') + x.rpm + ' RPM';
+const showRpm = x => (x.test ? 'Test: ' : '') + (x.limit ? '≥ ' : x.guess && !x.test ? 'ca. ' : '') + x.rpm + ' RPM';
 
 function setStatus(text, warn = false) {
   $('status').textContent = text;
   $('status').classList.toggle('warn', warn);
 }
 
-// Live-Meldung wie "RPM 45 Max 120" ("!" am Ende = Messgrenze erreicht)
+// Live-Meldung wie "RPM 45 Max 120" ("!" = Messgrenze erreicht), dahinter der Zustand aus STATES
 function handleLive(text) {
-  const m = /^RPM (\d+) Max (\d+)(!)?/.exec(text);
+  const m = /^RPM (\d+) Max (\d+)(!)?(?: ([A-Z]))?/.exec(text);
   if (!m) return;
   $('rpm').textContent = m[1];
   $('max').textContent = 'Max ' + m[2];
   $('limit').hidden = !m[3];
+  $('state').textContent = STATES[m[4]] || '';
+  $('state').classList.toggle('ready', m[4] === 'R');
 }
 
 // Fertiger Wurf vom Sensor: "Nummer;ReleaseRPM;MaxRPM;Hinweise;Laufzeit in ms"
@@ -142,18 +159,20 @@ function handleThrow(text) {
   lastThrow = text;
   save('lastThrow', lastThrow);
   const [rpm, max, flags, ms] = m.slice(2).map(Number);
-  if (rpm < minRpm) return;
-  throws.push({ t: Date.now(), rpm, max, ms, limit: Boolean(flags & 1), guess: Boolean(flags & 4) });
+  const test = Boolean(flags & 8);
+  if (!test && rpm < minRpm) return;
+  throws.push({ t: Date.now(), rpm, max, ms, limit: Boolean(flags & 1), guess: Boolean(flags & 4), test });
   save('throws', throws);
   render();
 }
 
 function render() {
-  $('count').textContent = throws.length;
-  const values = throws.map(x => x.rpm);
+  const real = throws.filter(x => !x.test);   // Tests zaehlen nicht in der Statistik
+  $('count').textContent = real.length;
+  const values = real.map(x => x.rpm);
   $('avg').textContent = values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : '–';
   $('best').textContent = values.length ? Math.max(...values) : '–';
-  const speeds = throws.map(kmh).filter(v => v !== null);
+  const speeds = real.map(kmh).filter(v => v !== null);
   $('speed').textContent = speeds.length ? showKmh(speeds.reduce((a, b) => a + b, 0) / speeds.length) : '–';
   const last = throws[throws.length - 1];
   $('last').hidden = !last;
@@ -189,9 +208,14 @@ function render() {
 let device = null;
 let wanted = false;   // true = Verbindung soll bestehen, bei Abbruch neu verbinden
 let wakeLock = null;
+let modeChar = null;
 
 async function keepAwake() {
   try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+
+async function sendMode() {
+  if (modeChar) await modeChar.writeValue(Uint8Array.of($('test').checked ? 1 : 0));
 }
 
 async function openConnection() {
@@ -205,12 +229,15 @@ async function openConnection() {
   };
   await listen(TEXT_CHAR, handleLive);
   let throwChar;
+  modeChar = null;
   try {
     throwChar = await listen(THROW_CHAR, handleThrow);
+    modeChar = await service.getCharacteristic(MODE_CHAR);
   } catch {
-    throw new Error('Wurfdaten nicht gefunden. Ist Firmware Version 2 auf dem Board? Falls ja, Bluetooth am Handy aus- und wieder einschalten.');
+    throw new Error('Wurfdaten nicht gefunden. Ist Firmware Version 3 auf dem Board? Falls ja, Bluetooth am Handy aus- und wieder einschalten.');
   }
   await throwChar.readValue();   // loest dasselbe Ereignis aus und holt einen verpassten Wurf nach
+  await sendMode();
   setStatus('Verbunden mit ' + (device.name || 'Sensor'));
   $('connect').textContent = 'Trennen';
 }
@@ -267,6 +294,8 @@ $('min').onchange = () => {
   save('minRpm', minRpm);
 };
 
+$('test').onchange = () => sendMode().catch(() => setStatus('Testmodus konnte nicht umgeschaltet werden', true));
+
 $('clear').onclick = () => {
   if (confirm('Alle ' + throws.length + ' Würfe löschen?')) {
     throws = [];
@@ -277,8 +306,8 @@ $('clear').onclick = () => {
 
 $('csv').onclick = () => {
   const rows = throws.map((x, i) =>
-    [i + 1, new Date(x.t).toLocaleString('de-DE').replace(',', ''), x.rpm, x.max ?? '', kmh(x) ? showKmh(kmh(x)) : '', x.limit ? 'ja' : 'nein', x.guess ? 'ja' : 'nein'].join(';'));
-  const blob = new Blob(['\ufeffWurf;Zeit;Release RPM;Max RPM;km/h;Messgrenze beim Release;Release geschätzt\n' + rows.join('\n')], { type: 'text/csv' });
+    [i + 1, new Date(x.t).toLocaleString('de-DE').replace(',', ''), x.rpm, x.max ?? '', kmh(x) ? showKmh(kmh(x)) : '', x.limit ? 'ja' : 'nein', x.guess ? 'ja' : 'nein', x.test ? 'ja' : 'nein'].join(';'));
+  const blob = new Blob(['\ufeffWurf;Zeit;Release RPM;Max RPM;km/h;Messgrenze beim Release;Release geschätzt;Test\n' + rows.join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'wuerfe.csv';
